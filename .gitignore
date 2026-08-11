@@ -1,0 +1,6 @@
+node_modules/
+.wrangler/
+
+# Holds a VAPID private key that can never be rotated. Losing it means
+# re-enrolling every device by hand; publishing it means anyone can notify them.
+kukuroo.credentials.json
