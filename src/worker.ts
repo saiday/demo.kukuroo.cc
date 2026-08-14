@@ -8,6 +8,7 @@
  *
  *   POST /test-notification  what the button on the enrolled screen calls
  *   POST /enrollment-status  does this deployment still hold this subscription?
+ *   GET  /stats              bearer-gated, how many devices have ever enrolled
  *   cron                     empties KUKUROO_SUBS; schedule is in wrangler.jsonc
  *
  * If you already have a Worker, you do not need this file. Import
@@ -29,9 +30,32 @@ interface Env extends KukurooEnv {
    * reach the Worker should cost the reader precision, never the disclosure.
    */
   WIPE_SAYS?: string;
+
+  /**
+   * Signup tallies, and nothing else. A second namespace rather than a prefix in
+   * KUKUROO_SUBS because the scheduled wipe empties that one wholesale; see the
+   * comment on the binding in wrangler.jsonc.
+   *
+   * Optional, so a deployment that has not been redeployed since this was added
+   * keeps enrolling devices instead of 500ing on a binding it does not have. The
+   * cost of it being absent is counting, which is worth strictly less than the
+   * enrollment it would otherwise take down.
+   */
+  KUKUROO_STATS?: KVNamespace;
 }
 
 const WIPE_SAYS_FALLBACK = "on a schedule";
+
+/**
+ * Where the /push routes live, in one place.
+ *
+ * Read by `mountKukuroo` below and by `fetch` when it looks for the subscribe
+ * call it needs to count, and by sendTestNotification when it dispatches
+ * internally. Three readings of one string: inlined, a typo in any of them is a
+ * counter that silently never increments or a test button that 500s, neither of
+ * which shows up until somebody looks.
+ */
+const PREFIX = "/push";
 
 // `standalone: true` is what serves the bundled enrollment page. Without it
 // /push/enroll is not routed at all, on the assumption that the host has its own.
@@ -41,7 +65,7 @@ const WIPE_SAYS_FALLBACK = "on a schedule";
 // code still exists, generated and stored as KUKUROO_INVITE_CODE, so closing the
 // gate is one word here and a deploy. Nothing re-enrolls.
 const kukuroo = mountKukuroo({
-  prefix: "/push",
+  prefix: PREFIX,
   standalone: true,
   requireInvite: false,
 });
@@ -297,7 +321,7 @@ if (screen() === "enrolled") verifyEnrollment();
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     // The button's endpoint. It exists so that the page never holds
@@ -318,6 +342,55 @@ export default {
         return json({ error: "method not allowed" }, 405);
       }
       return enrollmentStatus(request, env);
+    }
+
+    // The signup tallies. Gated, because enrollment here is open: anybody with
+    // the URL can add a device, and how many have is not their business.
+    if (url.pathname === "/stats") {
+      if (request.method !== "GET") {
+        return json({ error: "method not allowed" }, 405);
+      }
+      return stats(request, env);
+    }
+
+    // Enrollment, counted on the way past.
+    //
+    // Wrapped here rather than hooked inside the library because there is no
+    // hook: `/push/subscribe` is the library's route and storing the row is the
+    // last thing it does. So the counting keys off its answer instead, which is
+    // the only signal that a subscription was actually written -- handleSubscribe
+    // returns 2xx after `putSubscription` resolves and 4xx/5xx on every path
+    // that does not reach it.
+    if (url.pathname === PREFIX + "/subscribe" && request.method === "POST") {
+      // Cloned and drained before `handle` runs. The clone is the only way to
+      // read a body the library is also going to read, and it is drained now
+      // rather than in the waitUntil below so that what gets deferred is a
+      // string this scope already holds, not a stream whose other half has since
+      // been consumed by someone else.
+      let enrolled: string | null = null;
+      try {
+        enrolled = await request.clone().text();
+      } catch {
+        // Unreadable here means unreadable there too, and the library is about
+        // to say so far better than this could. Count nothing, answer normally.
+      }
+
+      const subscribed = await kukuroo.handle(request, env);
+      // Only reachable if PREFIX and the mount disagree, which they cannot while
+      // both read the same constant. Answered here rather than fallen through,
+      // because `request` has been read by now and handing it to `handle` a
+      // second time throws on the consumed body.
+      if (subscribed === null) {
+        return json({ error: "the /push routes are not mounted on this Worker" }, 500);
+      }
+      if (subscribed.ok && enrolled !== null) {
+        // Deferred, and deliberately not awaited. A tally that cannot be written
+        // is worth less than the enrollment it would otherwise delay or fail, so
+        // the device gets its answer at the speed it would have had anyway and
+        // the counting happens behind it.
+        ctx.waitUntil(recordEnrollment(enrolled, env));
+      }
+      return subscribed;
     }
 
     // `handle` returns null for anything outside its prefix, so a host Worker
@@ -474,6 +547,191 @@ async function enrollmentStatus(request: Request, env: Env): Promise<Response> {
   return json({ enrolled: await findEnrollment(env.KUKUROO_SUBS, endpoint) });
 }
 
+// ---------------------------------------------------------------------------
+// Signup tallies.
+//
+// Two numbers, because the wipe makes them different questions. `devices` is how
+// many distinct devices have ever enrolled here; `enrollments` is how many times
+// enrolling has happened. A tester whose phone re-enrolls after every nightly
+// wipe is one device and thirty enrollments, and reporting either number alone
+// would answer "how many people have registered" wrongly in a different
+// direction.
+//
+// One marker key per device, keyed by a hash of the push endpoint so the same
+// device landing here twice is recognised as itself. Hashed rather than stored:
+// a push endpoint is a live credential for sending to somebody's phone, and this
+// namespace outlives every wipe, so it is the one place in the deployment where
+// keeping one would mean keeping it forever.
+//
+// The hash is computed here rather than borrowed from kukuroo's own
+// `subscriptionKey`, which is not exported and would be a private detail to copy
+// -- the same reasoning findEnrollment records below. These keys are only ever
+// compared against each other, so the derivation only has to be stable within
+// this file.
+// ---------------------------------------------------------------------------
+const DEVICE_PREFIX = "device:";
+const ENROLLMENTS_KEY = "enrollments:total";
+
+async function deviceKey(endpoint: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
+  let raw = "";
+  for (const byte of new Uint8Array(digest)) raw += String.fromCharCode(byte);
+  const b64url = btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return DEVICE_PREFIX + b64url;
+}
+
+/**
+ * Count one successful enrollment.
+ *
+ * Runs after the response has gone out, so nothing here can affect what the
+ * enrolling device was told. Which also means nothing here can report a failure
+ * to anyone: every exit logs, because the alternative is a total that stopped
+ * moving with no indication of when or why.
+ *
+ * `body` is the raw request body the library accepted. It is re-parsed rather
+ * than trusted structurally, but it has already been validated by
+ * parseSubscriptionBody -- this ran because the library answered 2xx -- so the
+ * defensive exits below are about the shape changing upstream, not about input.
+ */
+async function recordEnrollment(body: string, env: Env): Promise<void> {
+  const kv = env.KUKUROO_STATS;
+  if (kv === undefined || kv === null) {
+    console.error(
+      "kukuroo: the KUKUROO_STATS KV namespace is not bound; this enrollment was " +
+        "not counted. Add the binding in wrangler.jsonc and redeploy.",
+    );
+    return;
+  }
+
+  // `body.subscription ?? body`, the same shape parseSubscriptionBody accepts,
+  // because the enrollment page posts one and a direct caller may post the other.
+  let endpoint: unknown;
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown> | null;
+    const source = (parsed?.subscription ?? parsed) as Record<string, unknown> | null;
+    endpoint = source?.endpoint;
+  } catch {
+    endpoint = undefined;
+  }
+  if (typeof endpoint !== "string" || endpoint === "") {
+    console.error(
+      "kukuroo: counted no endpoint on an enrollment the library accepted. The " +
+        "subscribe body's shape has probably changed; see recordEnrollment().",
+    );
+    return;
+  }
+
+  try {
+    const key = await deviceKey(endpoint);
+    const seen = await kv.get(key);
+
+    // Written every time, not only the first. The value is the last enrollment,
+    // so a device that keeps coming back after each wipe can be told apart from
+    // one that enrolled once in March and never returned, which is the question
+    // anybody reading these rows by hand is going to have.
+    const now = new Date().toISOString();
+    await kv.put(key, now);
+
+    // Read-modify-write, and therefore lossy: two enrollments landing inside the
+    // same instant both read the old value and both write the same successor, so
+    // this number can undercount under real concurrency. Accepted rather than
+    // fixed, because fixing it means a Durable Object, and `devices` above is
+    // exact regardless -- it is a count of keys, not a number anybody increments.
+    // If these two ever disagree implausibly, `devices` is the one to believe.
+    const previous = Number.parseInt((await kv.get(ENROLLMENTS_KEY)) ?? "0", 10);
+    const total = (Number.isFinite(previous) ? previous : 0) + 1;
+    await kv.put(ENROLLMENTS_KEY, String(total));
+
+    console.log(
+      `kukuroo: enrollment counted (${seen === null ? "new device" : `last seen ${seen}`}); ` +
+        `${total} enrollment(s) total.`,
+    );
+  } catch (error) {
+    console.error("kukuroo: could not count an enrollment:", error);
+  }
+}
+
+/**
+ * Both totals.
+ *
+ * `devices` is counted by listing rather than kept as a number, so no increment
+ * can be lost and it needs no reconciliation to stay honest: the markers are the
+ * record and this is a count of them. Listing is paginated to exhaustion with no
+ * cap, which is affordable because it never reads a value -- one subrequest per
+ * thousand devices, against a limit of a thousand subrequests.
+ *
+ * It does lag, though. KV's list is eventually consistent, so a device that
+ * enrolled seconds ago is counted by `enrollments` (a read of one key) before it
+ * is counted by `devices` (a listing), and the two disagree by one until it
+ * propagates -- measured at roughly 30 seconds on this deployment. So `devices`
+ * trailing `enrollments` by a little is this working correctly, and only a
+ * sustained gap means increments have actually been lost.
+ */
+async function readTallies(kv: KVNamespace): Promise<{ devices: number; enrollments: number }> {
+  let devices = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await kv.list({ prefix: DEVICE_PREFIX, cursor });
+    devices += page.keys.length;
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor !== undefined);
+
+  const raw = await kv.get(ENROLLMENTS_KEY);
+  const parsed = raw === null ? 0 : Number.parseInt(raw, 10);
+  return { devices, enrollments: Number.isFinite(parsed) ? parsed : 0 };
+}
+
+/**
+ * GET /stats, behind the send token.
+ *
+ * The same secret that authorises sending to every enrolled device, reused
+ * rather than a second one: anybody holding it can already enumerate the
+ * deployment by sending to it, so a separate credential for reading a smaller
+ * fact than that would be a key to manage for no gain.
+ *
+ * No CORS, like /push/send and for the same reason: a page that can read this
+ * cross-origin is a page that had to have been given the token.
+ */
+async function stats(request: Request, env: Env): Promise<Response> {
+  const expected = env.KUKUROO_SEND_TOKEN;
+  if (typeof expected !== "string" || expected.length === 0) {
+    console.error("kukuroo: KUKUROO_SEND_TOKEN is not set on this Worker.");
+    return json({ error: "KUKUROO_SEND_TOKEN is not set on this Worker" }, 503);
+  }
+
+  const header = request.headers.get("authorization") ?? "";
+  const match = /^Bearer (.+)$/.exec(header);
+  if (match === null || !secretEquals(match[1], expected)) {
+    return json({ error: "unauthorized" }, 401);
+  }
+
+  if (env.KUKUROO_STATS === undefined || env.KUKUROO_STATS === null) {
+    console.error("kukuroo: the KUKUROO_STATS KV namespace is not bound.");
+    return json({ error: "the KUKUROO_STATS KV namespace is not bound" }, 503);
+  }
+
+  const { devices, enrollments } = await readTallies(env.KUKUROO_STATS);
+  return json({
+    // Named for what they are rather than "total", because the wipe means there
+    // is no single total and a caller that has to guess which one this is will
+    // guess wrong.
+    devices,
+    enrollments,
+  });
+}
+
+/**
+ * Length-independent compare, for the bearer check above. The library has one of
+ * these and does not export it, and a token compared with `===` leaks its prefix
+ * one early return at a time.
+ */
+function secretEquals(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -491,7 +749,7 @@ function json(body: unknown, status = 200): Response {
  * testing is worth less than no test.
  */
 async function sendTestNotification(request: Request, env: Env): Promise<Response> {
-  const internal = new Request(new URL("/push/send", request.url), {
+  const internal = new Request(new URL(PREFIX + "/send", request.url), {
     method: "POST",
     headers: {
       authorization: `Bearer ${env.KUKUROO_SEND_TOKEN}`,

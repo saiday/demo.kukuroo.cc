@@ -29,7 +29,15 @@
   // Subscriptions. The binding name is not configurable; Kukuroo looks for
   // exactly this. Leaving out "id" lets wrangler create the namespace on the
   // first deploy.
-  "kv_namespaces": [{ "binding": "KUKUROO_SUBS" }],
+  //
+  // KUKUROO_STATS is ours rather than the library's, and it is a second
+  // namespace rather than a second prefix in the first one for exactly one
+  // reason: the wipe below empties KUKUROO_SUBS by listing it with no prefix
+  // filter and deleting everything it finds. That is deliberate (see
+  // wipeSubscriptions in src/worker.ts), so a signup total living in there
+  // would be reset to zero by the very event it exists to survive. Separate
+  // namespace, and the wipe cannot reach it.
+  "kv_namespaces": [{ "binding": "KUKUROO_SUBS" }, { "binding": "KUKUROO_STATS" }],
 
   // ---------------------------------------------------------------------------
   // The scheduled wipe. This fires `scheduled()` in src/worker.ts, which empties
