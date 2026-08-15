@@ -4,3 +4,9 @@ node_modules/
 # Holds a VAPID private key that can never be rotated. Losing it means
 # re-enrolling every device by hand; publishing it means anyone can notify them.
 kukuroo.credentials.json
+
+# Wrangler's local secrets, for `wrangler dev`. Nothing here creates one today,
+# but the convention is well known enough that somebody will, and this repo is
+# public: the whole file is secrets by definition.
+.dev.vars
+.dev.vars.*
