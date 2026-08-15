@@ -37,6 +37,17 @@
   // wipeSubscriptions in src/worker.ts), so a signup total living in there
   // would be reset to zero by the very event it exists to survive. Separate
   // namespace, and the wipe cannot reach it.
+  //
+  // One thing the account-level view will not tell you: this is not the only
+  // Kukuroo deployment on this account. `marketplace-watcher` binds a
+  // subscription store of its own, and wrangler titled that one "KUKUROO_SUBS",
+  // while these two, provisioned from here, came out as "demo-kukuroo-subs" and
+  // "demo-kukuroo-stats". So `wrangler kv namespace list` shows a namespace
+  // named after this binding, holding a single row, that belongs to neither
+  // line below. It is that deployment's one enrolled phone. Deleting it as
+  // debris unenrols the device silently, which is the failure this whole file
+  // is written around, so the account listing is not the place to judge what
+  // here is unused.
   "kv_namespaces": [{ "binding": "KUKUROO_SUBS" }, { "binding": "KUKUROO_STATS" }],
 
   // ---------------------------------------------------------------------------
