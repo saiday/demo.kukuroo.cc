@@ -753,10 +753,18 @@ async function enrollmentStatus(request: Request, env: Env): Promise<Response> {
 // keeping one would mean keeping it forever.
 //
 // The hash is computed here rather than borrowed from kukuroo's own
-// `subscriptionKey`, which is not exported and would be a private detail to copy
-// -- the same reasoning findEnrollment records below. These keys are only ever
-// compared against each other, so the derivation only has to be stable within
-// this file.
+// `subscriptionKey`, which findEnrollment above does use. That was once because
+// the library did not export it. Since 0.1.3 it does, so the reason is now a
+// different one, and worth stating rather than leaving as an apparent oversight:
+// the stale version of this comment invited exactly the wrong cleanup.
+//
+// The two derivations answer different questions. `subscriptionKey` names the
+// row kukuroo stores a subscription under, and its shape is the library's to
+// decide. This one names a tally marker that is only ever compared against other
+// markers, so it has to be stable within this file and nowhere else, which it
+// already is for every device counted so far. Adopting the library's would
+// rename all of them at once, in the one namespace the wipe cannot reach, and
+// `devices` would restart from zero with nothing anywhere reporting that it had.
 // ---------------------------------------------------------------------------
 const DEVICE_PREFIX = "device:";
 const ENROLLMENTS_KEY = "enrollments:total";
