@@ -16,7 +16,12 @@
  * `mountKukuroo` there instead and put the routes on the origin you already own.
  */
 
-import { mountKukuroo, type KukurooEnv, type StoredSubscription } from "kukuroo";
+import {
+  mountKukuroo,
+  subscriptionKey,
+  type KukurooEnv,
+  type StoredSubscription,
+} from "kukuroo";
 
 interface Env extends KukurooEnv {
   /**
@@ -266,9 +271,24 @@ button.addEventListener("click", async () => {
     //
     // Corrected straight from this answer rather than by calling
     // verifyEnrollment, which would ask the same question again and get a worse
-    // answer: this reply is a scan the deployment just finished, and a second
+    // answer: this reply is a lookup the deployment just finished, and a second
     // one moments later is a read of a namespace that has been written to since.
     if (body.enrolled === false) {
+      // Except when this page watched the enrollment happen a moment ago. Then
+      // the row exists -- /push/subscribe answers 2xx only after it is written
+      // -- and "not enrolled" is the deployment not seeing it yet rather than a
+      // fact about this device. Taking it at face value here is what put "this
+      // device is no longer enrolled" in front of somebody who had just
+      // enrolled, and then hid the button, so the only move left was to enroll
+      // again and land in the same window. Say what is actually happening and
+      // leave the screen alone; buttonFailed puts the button back to press.
+      if (Date.now() - enrolledAt < SETTLING_MS) {
+        buttonFailed(
+          "Failed: this deployment has not caught up with the enrollment yet. Give it " +
+          "a moment and press this again.",
+        );
+        return;
+      }
       buttonFailed("Failed: this device is no longer enrolled on this deployment.");
       showUnenrolled(WIPED);
       return;
@@ -305,14 +325,42 @@ button.addEventListener("click", async () => {
   }
 });
 
+/** Which of the library's five screens is showing, by the mark the rail rests on. */
+const screen = () => (mark.getAttribute("href") || "").replace("#g-", "");
+
+// How long after enrolling this page refuses to accept "not enrolled" as an
+// answer about itself.
+//
+// The row is written before /push/subscribe answers 2xx, so an enrollment that
+// reached the screen below is a row that exists. The deployment can still fail
+// to see it: KV is eventually consistent, and the miss this page's own load
+// recorded against that key can be served from cache for a while after the
+// write lands. Documented at up to 60 seconds, so that is what this is, rather
+// than the ~3 seconds actually measured here -- the cost of being generous is
+// one honestly-worded retry, and the cost of being tight is the false alarm
+// this whole window exists to prevent.
+const SETTLING_MS = 60000;
+
+// When this page last watched an enrollment finish, or 0 for never. Read by the
+// button, which is the one caller that can be told "not enrolled" about a row it
+// just watched get written.
+let enrolledAt = 0;
+// The screen sync() last saw, so a *transition* into "enrolled" can be told
+// apart from having loaded on it. Loading on it means some earlier visit
+// enrolled, which is the case verifyEnrollment exists to doubt; arriving on it
+// means the row was written seconds ago and is not in doubt at all.
+let previous = null;
+
 // The button belongs to the enrolled screen and to no other, so it goes away
 // again if the reader taps "Enroll again" and steps back. The note belongs to
 // every screen where enrolling is the thing about to happen or the thing that
 // just did; on "install" and "blocked" there is no enrollment to lose yet.
-const screen = () => (mark.getAttribute("href") || "").replace("#g-", "");
-
 function sync() {
   const at = screen();
+  if (at === "enrolled" && previous !== null && previous !== "enrolled") {
+    enrolledAt = Date.now();
+  }
+  previous = at;
   button.hidden = at !== "enrolled";
   note.hidden = at !== "enrolled" && at !== "allow" && at !== "invite";
   note.textContent = at === "enrolled" ? WIPE_AFTER : WIPE_BEFORE;
@@ -562,22 +610,7 @@ async function wipeSubscriptions(kv: KVNamespace): Promise<number> {
 }
 
 /**
- * How many rows a single status check will read before giving up and saying so.
- *
- * A bound rather than a hope: KV reads count against the Worker's subrequest
- * limit, and blowing it throws. This deployment's own limit is the one that
- * settles whether this number or that one is reached first, and it is not a
- * number this file can see: Workers Paid defaults to 10,000 subrequests per
- * invocation and can be raised or lowered in wrangler config, while the free
- * plan caps requests to Cloudflare services at 1,000, which is below this. So
- * the scan is bounded here *and* wrapped in a catch below, and both roads lead
- * to "could not tell" -- the cost of a namespace larger than whichever limit
- * bites first is a check that stops answering, never one that answers wrongly.
- */
-const SCAN_LIMIT = 2000;
-
-/**
- * What a scan for one endpoint can come back with.
+ * What a lookup for one endpoint can come back with.
  *
  * "absent" and "unknown" are kept apart all the way to both callers, because
  * one of them is grounds for telling somebody they have been silently
@@ -585,8 +618,8 @@ const SCAN_LIMIT = 2000;
  * deployment admitting it did not look properly.
  *
  * "found" carries the row it found, key and raw value both, so the test send
- * below can address that one subscription without scanning the namespace a
- * second time to re-read what this pass already held.
+ * below can address that one subscription without going back to KV to re-read
+ * what this lookup already held.
  */
 type Enrollment =
   | { state: "found"; key: string; raw: string }
@@ -596,53 +629,62 @@ type Enrollment =
 /**
  * Does this deployment still hold a row for this endpoint?
  *
- * Scanned and compared on `endpoint` rather than looked up by key. Kukuroo
- * derives its keys by hashing the endpoint, but neither that function nor its
- * prefix is exported from the package root, so reproducing the derivation here
- * would mean copying a private detail: if it ever changed, this would not fail
- * loudly, it would report every device unenrolled and put a false alarm on the
- * enrollment page. `StoredSubscription` *is* exported, so the row's shape is a
- * contract and `.endpoint` can be trusted to keep meaning what it means.
+ * One point read at the key kukuroo stores the row under. This used to list the
+ * namespace and compare `.endpoint` on every row, because the derivation was
+ * not exported from the package root and copying a private detail would fail
+ * silently if it ever changed. `subscriptionKey` is exported as of kukuroo
+ * 0.1.3, for this, and the library's own tests now assert it names the key
+ * `putSubscription` writes -- so the derivation is a contract rather than a
+ * guess, and the listing can go.
  *
- * A scan that dies partway is "unknown" and not a thrown exception, because
- * both callers already have somewhere sensible to put that answer and neither
- * has anywhere to put a throw: uncaught, it escapes `fetch` and reaches the
+ * Which matters for correctness and not only for cost. KV's list is eventually
+ * consistent: a device that enrolled a second ago is not reliably in it, so the
+ * scan reported a fresh enrollment as absent, and the test button turned that
+ * into "this device is no longer enrolled" over a row that was sitting in KV
+ * the whole time. Measured on this deployment at roughly three seconds, which
+ * is exactly the gap between enrolling and pressing the button.
+ *
+ * A read that throws is "unknown" and not a thrown exception, because both
+ * callers already have somewhere sensible to put that answer and neither has
+ * anywhere to put a throw: uncaught, it escapes `fetch` and reaches the
  * enrollment page as Cloudflare's 1101 error page, where the button reports it
- * as "HTTP 500" and the enrollment check reports nothing at all. Running out of
- * subrequests midway through a large namespace is the way this actually
- * happens, and it is exactly the case SCAN_LIMIT exists to keep survivable.
+ * as "HTTP 500" and the enrollment check reports nothing at all.
  */
 async function findEnrollment(kv: KVNamespace, endpoint: string): Promise<Enrollment> {
-  let cursor: string | undefined;
-  let scanned = 0;
-
+  let key: string;
+  let raw: string | null;
   try {
-    do {
-      const page = await kv.list({ cursor });
-      for (const entry of page.keys) {
-        if (++scanned > SCAN_LIMIT) return { state: "unknown" };
-        const raw = await kv.get(entry.name);
-        if (raw === null) continue; // deleted between list and get, so not this device
-        try {
-          if ((JSON.parse(raw) as StoredSubscription).endpoint === endpoint) {
-            return { state: "found", key: entry.name, raw };
-          }
-        } catch {
-          // An unreadable row is not the row being asked about. Skipping it is
-          // the same call kukuroo's own reader makes, for the same reason.
-        }
-      }
-      cursor = page.list_complete ? undefined : page.cursor;
-    } while (cursor !== undefined);
+    key = await subscriptionKey(endpoint);
+    raw = await kv.get(key);
   } catch (error) {
     // Logged, because "could not tell" is otherwise indistinguishable from a
     // deployment quietly failing every check, and the page cannot report the
     // difference: `wrangler tail` is where the reason lives.
-    console.error(`kukuroo: enrollment scan failed after ${scanned} row(s):`, error);
+    console.error("kukuroo: enrollment lookup failed:", error);
     return { state: "unknown" };
   }
 
-  return { state: "absent" };
+  if (raw === null) return { state: "absent" };
+
+  // The key is a hash of the endpoint, so a hit is this device's row rather
+  // than somebody else's, and this is not re-checking that. It is that the raw
+  // value is about to be handed to the sender as a subscription, and a row that
+  // cannot be read is not one that can be sent to -- better found here, where
+  // there is still an "absent" to report it as, than inside the fan-out.
+  try {
+    if ((JSON.parse(raw) as StoredSubscription).endpoint !== endpoint) {
+      console.error(
+        `kukuroo: the row at ${key} holds an endpoint it is not keyed by. Something ` +
+          `other than putSubscription has written to KUKUROO_SUBS.`,
+      );
+      return { state: "absent" };
+    }
+  } catch {
+    console.error(`kukuroo: the row at ${key} is not readable JSON; treating it as absent.`);
+    return { state: "absent" };
+  }
+
+  return { state: "found", key, raw };
 }
 
 /**
@@ -990,7 +1032,7 @@ async function sendTestNotification(request: Request, env: Env): Promise<Respons
 
   const found = await findEnrollment(env.KUKUROO_SUBS, endpoint);
   if (found.state === "unknown") {
-    // The scan gave up rather than finished. Sending on the strength of that is
+    // The read failed rather than missed. Sending on the strength of that is
     // not an option -- there is no row to scope to -- and reporting the device
     // unenrolled would be a false alarm, so say which of the two this is.
     return json({ error: "this deployment could not look up your enrollment" }, 503);
