@@ -6,7 +6,8 @@
  *   POST /push/subscribe   open: anyone with this URL can enroll a device
  *   POST /push/send        bearer-gated, encrypts and fans out
  *
- *   POST /test-notification  what the button on the enrolled screen calls
+ *   POST /test-notification  what the button on the enrolled screen calls,
+ *                            scoped to the one device that asked
  *   POST /enrollment-status  does this deployment still hold this subscription?
  *   GET  /stats              bearer-gated, how many devices have ever enrolled
  *   cron                     empties KUKUROO_SUBS; schedule is in wrangler.jsonc
@@ -209,6 +210,14 @@ button.hidden = true;
 button.textContent = "Send a test notification";
 again.before(button);
 
+/** Put the button back. Nothing was tested, so there is something to retry. */
+function buttonFailed(message) {
+  button.disabled = false;
+  button.textContent = "Send a test notification";
+  status.textContent = message;
+  status.dataset.error = "";
+}
+
 // One tap, and that is the whole contract: a test that can be repeated is a
 // button somebody holds down. It comes back only if the send failed, because
 // then nothing was tested and there is something to retry.
@@ -218,24 +227,81 @@ button.addEventListener("click", async () => {
   status.textContent = "";
   delete status.dataset.error;
 
+  // The endpoint of *this* browser, sent so the Worker can address the test at
+  // this device and no other. Enrollment here is open and there are usually
+  // several testers enrolled at once, and a test button that notifies all of
+  // them is a button nobody can press twice.
+  //
+  // Read per click rather than once at load: the subscription can be replaced
+  // while the page sits open, and a stale endpoint would send this test to
+  // whoever holds the old one now.
+  let endpoint = null;
   try {
-    const response = await fetch("/test-notification", { method: "POST" });
+    const subscription = await window.pushManager.getSubscription();
+    endpoint = subscription && subscription.endpoint;
+  } catch {
+    // Falls through to the same message as a missing one: from here they are
+    // the same fact, which is that this page cannot name its own device.
+  }
+  if (!endpoint) {
+    buttonFailed(
+      "Failed: this browser is not holding a push subscription. Reload the page " +
+      "and enroll again.",
+    );
+    return;
+  }
+
+  try {
+    const response = await fetch("/test-notification", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ endpoint }),
+    });
     const body = await response.json().catch(() => ({}));
+
+    // The deployment has no row for this device: the wipe has been through, or
+    // the subscription was replaced. Same correction the page makes on load,
+    // reached from the other direction, and it is worth more than the error
+    // text because it puts the way back on the screen.
+    //
+    // Corrected straight from this answer rather than by calling
+    // verifyEnrollment, which would ask the same question again and get a worse
+    // answer: this reply is a scan the deployment just finished, and a second
+    // one moments later is a read of a namespace that has been written to since.
+    if (body.enrolled === false) {
+      buttonFailed("Failed: this device is no longer enrolled on this deployment.");
+      showUnenrolled(WIPED);
+      return;
+    }
+
     if (!response.ok) throw new Error(body.error || ("HTTP " + response.status));
 
-    button.textContent = "Test notification sent";
-    // The fan-out count is the answer. Zero delivered is not a failure the
-    // response can report as one, and it is the case worth seeing: it means
-    // this deployment holds no subscription for anybody, this device included,
-    // which is exactly what the wipe above leaves behind.
-    status.textContent = body.delivered === 0
-      ? "Sent to 0 devices. Nothing is enrolled on this deployment."
-      : "Sent to " + body.delivered + (body.delivered === 1 ? " device." : " devices.");
+    // One device was addressed, so the fan-out count is a yes or a no about
+    // this phone rather than a population. "removed" is the interesting no:
+    // the push service says this subscription is dead, and the row has just
+    // been deleted, so the screen is wrong as well and this is the only moment
+    // anything knows it. Asking /enrollment-status instead would be asking KV
+    // to report a delete it performed microseconds ago, which it does not do
+    // for something like half a minute -- the answer would come back "enrolled",
+    // and the screen would keep saying so under a message saying otherwise.
+    if (body.delivered === 1) {
+      button.textContent = "Test notification sent";
+      status.textContent = "Sent to this device.";
+    } else if (body.removed === 1) {
+      buttonFailed(
+        "Failed: the push service has dropped this device's subscription. Enroll " +
+        "again to carry on.",
+      );
+      showUnenrolled(DROPPED);
+    } else {
+      const failure = (body.failures && body.failures[0]) || {};
+      buttonFailed(
+        "Failed: the push service did not accept it" +
+        (failure.status ? " (HTTP " + failure.status + ")" : "") + ".",
+      );
+    }
   } catch (error) {
-    button.disabled = false;
-    button.textContent = "Send a test notification";
-    status.textContent = "Failed: " + error.message;
-    status.dataset.error = "";
+    buttonFailed("Failed: " + error.message);
   }
 });
 
@@ -256,6 +322,42 @@ const OBSERVED = { subtree: true, attributes: true, attributeFilter: ["href"] };
 const observer = new MutationObserver(sync);
 observer.observe(rail, OBSERVED);
 sync();
+
+/**
+ * Put the "no longer enrolled" screen up, with the reason it happened.
+ *
+ * Separate from the check below because the two callers that know this for a
+ * fact do not need the check, and must not be made to depend on it: both learn
+ * it from a send that just deleted the row or just failed to find one, and
+ * re-asking KV moments later is the one question it is least able to answer.
+ * See where the button calls this.
+ */
+function showUnenrolled(why) {
+  // Disconnected across the write, which also empties the observer's queue, so
+  // correcting the screen cannot be mistaken for the page having changed it.
+  observer.disconnect();
+  mark.setAttribute("href", "#g-allow");
+  rail.removeAttribute("data-lit");
+  rail.setAttribute("data-live", "");
+  heading.textContent = "This device is no longer enrolled";
+  lede.textContent = why;
+  again.textContent = "Enroll this device again";
+  again.hidden = false;
+  observer.observe(rail, OBSERVED);
+  sync();
+}
+
+const WIPED =
+  "It was, and this browser still holds the subscription, but this deployment " +
+  "has deleted its record of it. That is the wipe described below, and nothing " +
+  "will arrive here until you enroll again.";
+// A different cause with the same shape, and worth saying apart: this one is
+// not the wipe, so somebody who enrolls again after it has no reason to expect
+// it to happen at the next midnight.
+const DROPPED =
+  "This browser still holds the subscription, but the push service says it is " +
+  "no longer valid, so this deployment has just deleted its record of it. " +
+  "Nothing will arrive here until you enroll again.";
 
 /**
  * "This device is already enrolled" is a fact about this browser, not about
@@ -292,21 +394,7 @@ async function verifyEnrollment() {
   // sentence this exists to correct, pointing the other way.
   if (enrolled !== false) return;
 
-  // Disconnected across the write, which also empties the observer's queue, so
-  // correcting the screen cannot be mistaken for the page having changed it.
-  observer.disconnect();
-  mark.setAttribute("href", "#g-allow");
-  rail.removeAttribute("data-lit");
-  rail.setAttribute("data-live", "");
-  heading.textContent = "This device is no longer enrolled";
-  lede.textContent =
-    "It was, and this browser still holds the subscription, but this deployment " +
-    "has deleted its record of it. That is the wipe described below, and nothing " +
-    "will arrive here until you enroll again.";
-  again.textContent = "Enroll this device again";
-  again.hidden = false;
-  observer.observe(rail, OBSERVED);
-  sync();
+  showUnenrolled(WIPED);
 }
 
 // Only the screen the page loaded in. A device that reaches "enrolled" by
@@ -327,8 +415,10 @@ export default {
     // The button's endpoint. It exists so that the page never holds
     // KUKUROO_SEND_TOKEN: /push/send is bearer-gated and refuses CORS precisely
     // because a browser carrying that token can send anything to every enrolled
-    // device forever. Here the token stays in the Worker and the payload is a
-    // constant, so the most a caller can do is trigger this one notification.
+    // device forever. Here the token stays in the Worker, the payload is a
+    // constant, and the fan-out is scoped to the one endpoint the caller named,
+    // so the most a caller can do is trigger this one notification on a device
+    // whose endpoint they already had.
     if (url.pathname === "/test-notification") {
       if (request.method !== "POST") {
         return json({ error: "method not allowed" }, 405);
@@ -397,14 +487,19 @@ export default {
     // keeps control of its own routing. Here there is nothing else to route.
     const response = await kukuroo.handle(request, env);
     if (response !== null) {
-      return url.pathname === "/push/enroll" && request.method === "GET"
+      // Built from PREFIX rather than written out, like every other reading of
+      // it. A literal here that stopped matching would not 404 or throw: the
+      // page would carry on being served, without the test button and without
+      // the wipe disclosure, which is the failure pageAdditions() calls the one
+      // nobody would notice.
+      return url.pathname === PREFIX + "/enroll" && request.method === "GET"
         ? withPageAdditions(response, env)
         : response;
     }
 
     // Send people to the page that does something, rather than a bare 404.
     if (url.pathname === "/") {
-      return Response.redirect(new URL("/push/enroll", request.url).toString(), 302);
+      return Response.redirect(new URL(PREFIX + "/enroll", request.url).toString(), 302);
     }
 
     return new Response("Not found\n", { status: 404 });
@@ -470,19 +565,36 @@ async function wipeSubscriptions(kv: KVNamespace): Promise<number> {
  * How many rows a single status check will read before giving up and saying so.
  *
  * A bound rather than a hope: KV reads count against the Worker's subrequest
- * limit, and blowing it throws, which reaches the page as a failed request. The
- * page treats that as "could not tell" and leaves the reader's screen alone, so
- * the cost of a namespace larger than this is a check that stops answering, not
- * one that starts answering wrongly.
+ * limit, and blowing it throws. This deployment's own limit is the one that
+ * settles whether this number or that one is reached first, and it is not a
+ * number this file can see: Workers Paid defaults to 10,000 subrequests per
+ * invocation and can be raised or lowered in wrangler config, while the free
+ * plan caps requests to Cloudflare services at 1,000, which is below this. So
+ * the scan is bounded here *and* wrapped in a catch below, and both roads lead
+ * to "could not tell" -- the cost of a namespace larger than whichever limit
+ * bites first is a check that stops answering, never one that answers wrongly.
  */
 const SCAN_LIMIT = 2000;
 
 /**
- * Does this deployment still hold a row for this endpoint?
+ * What a scan for one endpoint can come back with.
  *
- * `true`, `false`, or `null` for "could not tell", which the page needs kept
- * distinct from `false`: one of them is grounds for telling somebody they have
- * been silently unenrolled and the other is not.
+ * "absent" and "unknown" are kept apart all the way to both callers, because
+ * one of them is grounds for telling somebody they have been silently
+ * unenrolled -- or for refusing to send them a test -- and the other is this
+ * deployment admitting it did not look properly.
+ *
+ * "found" carries the row it found, key and raw value both, so the test send
+ * below can address that one subscription without scanning the namespace a
+ * second time to re-read what this pass already held.
+ */
+type Enrollment =
+  | { state: "found"; key: string; raw: string }
+  | { state: "absent" }
+  | { state: "unknown" };
+
+/**
+ * Does this deployment still hold a row for this endpoint?
  *
  * Scanned and compared on `endpoint` rather than looked up by key. Kukuroo
  * derives its keys by hashing the endpoint, but neither that function nor its
@@ -491,28 +603,61 @@ const SCAN_LIMIT = 2000;
  * loudly, it would report every device unenrolled and put a false alarm on the
  * enrollment page. `StoredSubscription` *is* exported, so the row's shape is a
  * contract and `.endpoint` can be trusted to keep meaning what it means.
+ *
+ * A scan that dies partway is "unknown" and not a thrown exception, because
+ * both callers already have somewhere sensible to put that answer and neither
+ * has anywhere to put a throw: uncaught, it escapes `fetch` and reaches the
+ * enrollment page as Cloudflare's 1101 error page, where the button reports it
+ * as "HTTP 500" and the enrollment check reports nothing at all. Running out of
+ * subrequests midway through a large namespace is the way this actually
+ * happens, and it is exactly the case SCAN_LIMIT exists to keep survivable.
  */
-async function findEnrollment(kv: KVNamespace, endpoint: string): Promise<boolean | null> {
+async function findEnrollment(kv: KVNamespace, endpoint: string): Promise<Enrollment> {
   let cursor: string | undefined;
   let scanned = 0;
 
-  do {
-    const page = await kv.list({ cursor });
-    for (const entry of page.keys) {
-      if (++scanned > SCAN_LIMIT) return null;
-      const raw = await kv.get(entry.name);
-      if (raw === null) continue; // deleted between list and get, so not this device
-      try {
-        if ((JSON.parse(raw) as StoredSubscription).endpoint === endpoint) return true;
-      } catch {
-        // An unreadable row is not the row being asked about. Skipping it is
-        // the same call kukuroo's own reader makes, for the same reason.
+  try {
+    do {
+      const page = await kv.list({ cursor });
+      for (const entry of page.keys) {
+        if (++scanned > SCAN_LIMIT) return { state: "unknown" };
+        const raw = await kv.get(entry.name);
+        if (raw === null) continue; // deleted between list and get, so not this device
+        try {
+          if ((JSON.parse(raw) as StoredSubscription).endpoint === endpoint) {
+            return { state: "found", key: entry.name, raw };
+          }
+        } catch {
+          // An unreadable row is not the row being asked about. Skipping it is
+          // the same call kukuroo's own reader makes, for the same reason.
+        }
       }
-    }
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor !== undefined);
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor !== undefined);
+  } catch (error) {
+    // Logged, because "could not tell" is otherwise indistinguishable from a
+    // deployment quietly failing every check, and the page cannot report the
+    // difference: `wrangler tail` is where the reason lives.
+    console.error(`kukuroo: enrollment scan failed after ${scanned} row(s):`, error);
+    return { state: "unknown" };
+  }
 
-  return false;
+  return { state: "absent" };
+}
+
+/**
+ * The endpoint a caller named, or a Response saying why it is not usable.
+ *
+ * Shared by the two routes that take one, because they take the same thing for
+ * the same reason and an endpoint that is good enough to look up is good enough
+ * to send to.
+ */
+function readEndpoint(body: unknown): string | Response {
+  const supplied = (body as Record<string, unknown> | null)?.endpoint;
+  if (typeof supplied !== "string" || !supplied.startsWith("https://")) {
+    return json({ error: "endpoint must be an https URL" }, 400);
+  }
+  return supplied;
 }
 
 /**
@@ -524,17 +669,15 @@ async function findEnrollment(kv: KVNamespace, endpoint: string): Promise<boolea
  * the question already had to have been given the answer's subject.
  */
 async function enrollmentStatus(request: Request, env: Env): Promise<Response> {
-  let body: Record<string, unknown> | null;
+  let body: unknown;
   try {
-    body = (await request.json()) as Record<string, unknown> | null;
+    body = await request.json();
   } catch {
     return json({ error: "body must be JSON" }, 400);
   }
 
-  const endpoint = body === null ? undefined : body.endpoint;
-  if (typeof endpoint !== "string" || !endpoint.startsWith("https://")) {
-    return json({ error: "endpoint must be an https URL" }, 400);
-  }
+  const endpoint = readEndpoint(body);
+  if (endpoint instanceof Response) return endpoint;
 
   // Unbound KV is a broken deployment, not an unenrolled device. Saying "could
   // not tell" leaves the page quiet; saying `false` would announce a wipe that
@@ -544,7 +687,11 @@ async function enrollmentStatus(request: Request, env: Env): Promise<Response> {
     return json({ enrolled: null });
   }
 
-  return json({ enrolled: await findEnrollment(env.KUKUROO_SUBS, endpoint) });
+  const found = await findEnrollment(env.KUKUROO_SUBS, endpoint);
+  // `null` for "could not tell", which the page keeps distinct from `false`.
+  return json({
+    enrolled: found.state === "unknown" ? null : found.state === "found",
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -699,8 +846,13 @@ async function stats(request: Request, env: Env): Promise<Response> {
     return json({ error: "KUKUROO_SEND_TOKEN is not set on this Worker" }, 503);
   }
 
-  const header = request.headers.get("authorization") ?? "";
-  const match = /^Bearer (.+)$/.exec(header);
+  // Parsed exactly as the library parses it for /push/send: trimmed, the scheme
+  // case-insensitive as RFC 7235 says it is, and any run of whitespace after it.
+  // The same token in the same header authorising one of these two routes and
+  // not the other is a thing nobody would think to test for, and the difference
+  // would look like the credential being wrong rather than the parsing.
+  const header = (request.headers.get("authorization") ?? "").trim();
+  const match = /^Bearer\s+(.+)$/i.exec(header);
   if (match === null || !secretEquals(match[1], expected)) {
     return json({ error: "unauthorized" }, 401);
   }
@@ -740,7 +892,79 @@ function json(body: unknown, status = 200): Response {
 }
 
 /**
- * Run the curl the button stands in for, without leaving the Worker.
+ * A KUKUROO_SUBS that holds exactly one row.
+ *
+ * This is how the test notification reaches one device. `send()` fans out over
+ * whatever `listSubscriptions` finds in `env.KUKUROO_SUBS` and takes no target
+ * of any kind, so the only place to narrow it without reimplementing the send
+ * is the namespace it reads. Narrowing there rather than copying the sender
+ * keeps the button on the real path -- the same VAPID signing, the same
+ * encryption, the same 404/410 handling -- which is the whole reason it
+ * dispatches through `kukuroo.handle` instead of calling `send()` directly.
+ *
+ * Three methods, because the send path uses three: `list` and `get` to find the
+ * subscriptions, and `delete` when a push service reports one dead. `delete`
+ * goes to the real namespace, deliberately: that cleanup is correct and this
+ * device's row genuinely should go. Anything else the library might one day
+ * call is absent rather than stubbed, so it throws where somebody can see it
+ * instead of quietly reading an empty namespace and reporting a send to nobody.
+ *
+ * Which is a promise the reads have to keep as well, not only the missing
+ * methods: a stub that answers a question it was not really asked is the same
+ * silent wrong answer arriving by a shorter route. So `get` refuses a type it
+ * cannot honour rather than handing back a string to a caller that asked for
+ * parsed JSON, and `list` reports only what it actually holds.
+ */
+function scopedToOneSubscription(kv: KVNamespace, row: { key: string; raw: string }): KVNamespace {
+  const scoped = {
+    list: async (options?: { prefix?: string | null; cursor?: string | null }) => {
+      const prefix = options?.prefix ?? "";
+      // A cursor means the caller is asking for the page after the only one
+      // there is, which cannot happen below, but answering it honestly costs a
+      // line and guessing wrong would resend.
+      const keys =
+        options?.cursor || !row.key.startsWith(prefix) ? [] : [{ name: row.key }];
+      return { keys, list_complete: true, cacheStatus: null };
+    },
+    // `type` is what kukuroo 0.1.2 does not pass: listSubscriptions reads the
+    // row as text and parses it itself. A version that starts asking for "json"
+    // or "arrayBuffer" would get a string back from here, which parses to a
+    // subscription with no endpoint and sends to nobody while reporting a
+    // per-device failure. Refused instead, so the change surfaces as one loud
+    // error rather than a test button that stops working and says why in a
+    // sentence about somebody else's push service.
+    get: async (key: string, type?: unknown) => {
+      if (type !== undefined) {
+        throw new Error(
+          `kukuroo demo: scopedToOneSubscription.get cannot serve type ` +
+            `${JSON.stringify(type)}; it holds one row as text. The library's read of ` +
+            `KUKUROO_SUBS has changed shape -- see scopedToOneSubscription() in ` +
+            `src/worker.ts.`,
+        );
+      }
+      return key === row.key ? row.raw : null;
+    },
+    delete: (key: string) => kv.delete(key),
+  };
+  // The three methods above are the send path's whole surface on this binding.
+  // The cast is what says so out loud; see the note above on what is missing.
+  return scoped as unknown as KVNamespace;
+}
+
+/**
+ * Run the curl the button stands in for, without leaving the Worker, addressed
+ * at the one device that asked for it.
+ *
+ * Enrollment here is open, so at any moment this deployment holds a row for
+ * every tester who has ever pressed the button, and a test that fanned out
+ * meant nobody could try the demo without notifying all of them. The endpoint
+ * comes from the page, is looked up in KV, and only that row is in scope for
+ * the send.
+ *
+ * Ungated, like /enrollment-status and for the same reason: the endpoint is the
+ * credential. It is a long unguessable URL that only the device and this
+ * deployment ever held, so naming one is something only its owner can do, and
+ * the payload is a constant either way.
  *
  * Dispatched back through `kukuroo.handle` rather than reimplemented on top of
  * `send()`, so the button tests the same path a real caller takes: the bearer
@@ -749,6 +973,38 @@ function json(body: unknown, status = 200): Response {
  * testing is worth less than no test.
  */
 async function sendTestNotification(request: Request, env: Env): Promise<Response> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "body must be JSON" }, 400);
+  }
+
+  const endpoint = readEndpoint(body);
+  if (endpoint instanceof Response) return endpoint;
+
+  if (env.KUKUROO_SUBS === undefined || env.KUKUROO_SUBS === null) {
+    console.error("kukuroo: the KUKUROO_SUBS KV namespace is not bound.");
+    return json({ error: "the KUKUROO_SUBS KV namespace is not bound" }, 503);
+  }
+
+  const found = await findEnrollment(env.KUKUROO_SUBS, endpoint);
+  if (found.state === "unknown") {
+    // The scan gave up rather than finished. Sending on the strength of that is
+    // not an option -- there is no row to scope to -- and reporting the device
+    // unenrolled would be a false alarm, so say which of the two this is.
+    return json({ error: "this deployment could not look up your enrollment" }, 503);
+  }
+  if (found.state === "absent") {
+    // `enrolled: false` rather than only prose, because the page acts on it:
+    // it is the same fact /enrollment-status returns, and the button uses it to
+    // correct the screen instead of leaving "already enrolled" standing.
+    return json(
+      { error: "this device is not enrolled on this deployment", enrolled: false },
+      409,
+    );
+  }
+
   const internal = new Request(new URL(PREFIX + "/send", request.url), {
     method: "POST",
     headers: {
@@ -758,7 +1014,10 @@ async function sendTestNotification(request: Request, env: Env): Promise<Respons
     body: JSON.stringify(TEST_NOTIFICATION),
   });
 
-  const response = await kukuroo.handle(internal, env);
+  const response = await kukuroo.handle(internal, {
+    ...env,
+    KUKUROO_SUBS: scopedToOneSubscription(env.KUKUROO_SUBS, found),
+  });
   // Only reachable if the prefix above and the path here disagree, which is a
   // deploy-time mistake rather than a caller's, so say so instead of 404ing.
   if (response === null) {
