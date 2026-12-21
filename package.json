@@ -8,7 +8,7 @@
     "tail": "wrangler tail"
   },
   "dependencies": {
-    "kukuroo": "0.1.3"
+    "kukuroo": "0.2.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5",
