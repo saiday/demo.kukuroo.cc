@@ -1,11 +1,13 @@
 # demo.kukuroo.cc
 
 A live, public demo of [Kukuroo](https://github.com/saiday/kukuroo): a Cloudflare Worker
-that is a self-hosted Web Push service, so an iPhone can receive real notifications with
-no server, no vendor, and no native app.
+that is a self-hosted Web Push service, so Safari on iPhone, iPad and Mac, and Firefox on
+macOS, Linux, Windows and Android, can receive real notifications with no server, no
+vendor, and no native app.
 
-Open <https://demo.kukuroo.cc/> on an iPhone, add the page to the Home Screen, open it from
-there, and enroll. Then press **Send a test notification**. That is the whole demo.
+On an iPhone or iPad, open <https://demo.kukuroo.cc/> in Safari, add the page to the Home
+Screen, open it from there, and enroll. In Safari 18.5+ on a Mac or Firefox 162+, open it in
+a normal tab and enroll. Then press **Send a test notification**. That is the whole demo.
 
 Two things about this deployment specifically, before you enroll:
 
@@ -28,7 +30,7 @@ already own.
 
 | Route | Gate | What it does |
 | --- | --- | --- |
-| `GET /push/enroll` | open | the enrollment page you add to your Home Screen |
+| `GET /push/enroll` | open | the enrollment page devices enroll from |
 | `GET /push/public-key` | open | the VAPID public key, for the enrollment page |
 | `POST /push/subscribe` | open here | stores a subscription |
 | `POST /push/send` | bearer | encrypts and fans out to every enrolled device |

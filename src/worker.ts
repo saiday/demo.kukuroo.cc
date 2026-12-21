@@ -1,7 +1,7 @@
 /**
  * A standalone Kukuroo deployment: a notification sink and nothing else.
  *
- *   GET  /push/enroll      the enrollment page you add to your Home Screen
+ *   GET  /push/enroll      the enrollment page devices enroll from
  *   GET  /push/public-key  the VAPID public key, for the enrollment page
  *   POST /push/subscribe   open: anyone with this URL can enroll a device
  *   POST /push/send        bearer-gated, encrypts and fans out
